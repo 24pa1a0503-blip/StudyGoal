@@ -1,5 +1,7 @@
+require('dotenv').config();
+
 const express = require('express');
-const admin = require('firebase-admin');
+const mongoose = require('mongoose');
 const bcrypt = require('bcryptjs');
 const session = require('express-session');
 const bodyParser = require('body-parser');
@@ -7,47 +9,64 @@ const path = require('path');
 
 const app = express();
 
-const serviceAccount = require("./serviceAccountKey.json");
+// 1. Connect to MongoDB (Uses Cloud URI from .env or falls back to local database)
+const dbURI = process.env.MONGODB_URI || 'mongodb://127.0.0.1:27017/studygoal';
 
-admin.initializeApp({
-  credential: admin.credential.cert(serviceAccount)
+mongoose.connect(dbURI)
+  .then(() => console.log('✅ Connected to MongoDB successfully!'))
+  .catch(err => console.error('❌ MongoDB connection error:', err));
+
+// 2. Define User Schema & Model
+const userSchema = new mongoose.Schema({
+  fullname: { type: String, required: true },
+  email: { type: String, required: true, unique: true },
+  password: { type: String, required: true },
+  createdAt: { type: Date, default: Date.now }
 });
+const User = mongoose.model('User', userSchema);
 
-const db = admin.firestore();
+// 3. Define Goal Schema & Model
+const goalSchema = new mongoose.Schema({
+  userEmail: { type: String, required: true },
+  text: { type: String, required: true },
+  createdAt: { type: Date, default: Date.now }
+});
+const Goal = mongoose.model('Goal', goalSchema);
 
+// 4. Middleware Setup
 app.set('view engine', 'ejs');
 app.use(bodyParser.urlencoded({ extended: true }));
 app.use(express.static('public'));
 app.use(session({
-  secret: 'studygoal_secret_key',
+  secret: process.env.SESSION_SECRET || 'studygoal_secret_key',
   resave: false,
   saveUninitialized: true
 }));
 
+// 5. Routes
 app.get('/', (req, res) => res.redirect('/login'));
 
 app.get('/signup', (req, res) => res.render('signup', { error: null }));
 
 app.get('/login', (req, res) => res.render('login', { error: null }));
 
+// Signup POST Route
 app.post('/signup', async (req, res) => {
   const { fullname, email, password } = req.body;
 
   try {
-    const userRef = db.collection('users').doc(email);
-    const doc = await userRef.get();
+    const existingUser = await User.findOne({ email });
 
-    if (doc.exists) {
+    if (existingUser) {
       return res.render('signup', { error: 'Email already registered!' });
     }
 
     const hashedPassword = await bcrypt.hash(password, 10);
 
-    await userRef.set({
+    await User.create({
       fullname,
       email,
-      password: hashedPassword,
-      createdAt: new Date().toISOString()
+      password: hashedPassword
     });
 
     res.redirect('/login');
@@ -57,23 +76,21 @@ app.post('/signup', async (req, res) => {
   }
 });
 
+// Login POST Route
 app.post('/login', async (req, res) => {
   const { email, password } = req.body;
 
   try {
-    const userRef = db.collection('users').doc(email);
-    const doc = await userRef.get();
+    const userData = await User.findOne({ email });
 
-    if (!doc.exists) {
+    if (!userData) {
       return res.render('login', { error: 'User not found!' });
     }
 
-    const userData = doc.data();
-    
     const isMatch = await bcrypt.compare(password, userData.password);
 
     if (isMatch) {
-      req.session.user = userData;
+      req.session.user = { fullname: userData.fullname, email: userData.email };
       res.redirect('/dashboard');
     } else {
       res.render('login', { error: 'Invalid password!' });
@@ -84,20 +101,12 @@ app.post('/login', async (req, res) => {
   }
 });
 
+// Dashboard GET Route
 app.get('/dashboard', async (req, res) => {
   if (!req.session.user) return res.redirect('/login');
 
   try {
-    const goalsSnapshot = await db.collection('users')
-      .doc(req.session.user.email)
-      .collection('goals')
-      .orderBy('createdAt', 'desc')
-      .get();
-
-    const goals = [];
-    goalsSnapshot.forEach(doc => {
-      goals.push({ id: doc.id, ...doc.data() });
-    });
+    const goals = await Goal.find({ userEmail: req.session.user.email }).sort({ createdAt: -1 });
 
     res.render('dashboard', { user: req.session.user, goals: goals });
   } catch (err) {
@@ -106,6 +115,7 @@ app.get('/dashboard', async (req, res) => {
   }
 });
 
+// Add Goal POST Route
 app.post('/add-goal', async (req, res) => {
   if (!req.session.user) return res.redirect('/login');
   
@@ -113,9 +123,9 @@ app.post('/add-goal', async (req, res) => {
   const userEmail = req.session.user.email;
 
   try {
-    await db.collection('users').doc(userEmail).collection('goals').add({
-      text: goalText,
-      createdAt: new Date().toISOString()
+    await Goal.create({
+      userEmail,
+      text: goalText
     });
     res.redirect('/dashboard');
   } catch (err) {
@@ -123,24 +133,26 @@ app.post('/add-goal', async (req, res) => {
   }
 });
 
+// Delete Goal POST Route
 app.post('/delete-goal', async (req, res) => {
   if (!req.session.user) return res.redirect('/login');
 
   const goalId = req.body.goalId;
-  const userEmail = req.session.user.email;
 
   try {
-    await db.collection('users').doc(userEmail).collection('goals').doc(goalId).delete();
+    await Goal.findByIdAndDelete(goalId);
     res.redirect('/dashboard');
   } catch (err) {
     res.status(500).send("Error deleting goal");
   }
 });
 
+// Logout Route
 app.get('/logout', (req, res) => {
   req.session.destroy();
   res.redirect('/login');
 });
 
+// 6. Start Express Server
 const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => console.log(`🚀 Server running on http://localhost:${PORT}`));
